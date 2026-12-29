@@ -302,6 +302,9 @@ class Scheduler(SchedulerInterface):
         # Blocks each KV cache group loads synchronously for a request, until
         # the output of the step that loaded them is processed.
         self._sync_kv_load_blocks: dict[str, tuple[list[int], ...]] = {}
+        # Request ID, outstanding tokens and grouped table at release. A later
+        # layerwise read can fail even without a synchronous load record.
+        self._retired_kv_blocks: list[tuple[str, int, KVCacheBlocks]] = []
 
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
@@ -2761,6 +2764,13 @@ class Scheduler(SchedulerInterface):
             failed_kv_load_req_ids.update(
                 self._handle_invalid_blocks(kv_connector_output.invalid_block_ids)
             )
+        if self._retired_kv_blocks:
+            # Drain after processing failures, even if the request was aborted.
+            self._retired_kv_blocks = [
+                (req_id, tokens_left, table)
+                for req_id, pending, table in self._retired_kv_blocks
+                if (tokens_left := pending - num_scheduled_tokens.get(req_id, 0)) > 0
+            ]
         if kv_connector_output and kv_connector_output.mrope_position_deltas:
             # Record before the loop below can finish (and free) a request.
             for req_id, delta in kv_connector_output.mrope_position_deltas.items():
@@ -3718,6 +3728,20 @@ class Scheduler(SchedulerInterface):
         """Free the request's KV blocks, deferring the return to the block
         pool when an in-flight GPU step may still write them.
         """
+        if (
+            request.num_in_flight_tokens > request.num_stale_output_tokens
+            and self.connector is not None
+            and len(self.kv_cache_config.kv_cache_groups) > 1
+        ):
+            # Keep the grouped table before free flattens it. The block pool
+            # still releases the physical blocks on its usual schedule.
+            self._retired_kv_blocks.append(
+                (
+                    request.request_id,
+                    request.num_in_flight_tokens,
+                    self.kv_cache_manager.get_blocks(request.request_id),
+                )
+            )
         if self._request_blocks_can_be_freed(request):
             self.kv_cache_manager.free(request)
             return
@@ -4418,27 +4442,41 @@ class Scheduler(SchedulerInterface):
         preempted_early = set(failed) - affected
         async_affected: set[str] = set()
         blocks_to_evict = [set(ids) for ids in bad_block_ids]
+        # Finished requests can still hold their blocks for a connector send.
+        active = (RequestStatus.RUNNING, RequestStatus.WAITING_FOR_REMOTE_KVS)
+        candidates: list[tuple[str, KVCacheBlocks | None]] = [
+            (req_id, None)
+            for req_id, request in self.requests.items()
+            if request.status in active
+            or (request.is_finished() and request.num_in_flight_tokens)
+        ]
+        candidates.extend(
+            (req_id, table) for req_id, _, table in self._retired_kv_blocks
+        )
         # A reader may share only a later checkpoint, not the failed block.
         # Revisit earlier readers whenever a dependent suffix adds blocks.
         while True:
             num_blocks = sum(map(len, blocks_to_evict))
-            for request in self.requests.values():
-                if request.status not in (
-                    RequestStatus.RUNNING,
-                    RequestStatus.WAITING_FOR_REMOTE_KVS,
-                ):
-                    continue
+            for req_id, table in candidates:
                 block_ids = self.kv_cache_manager.get_block_ids_from_first_of(
-                    request.request_id, blocks_to_evict
+                    req_id, blocks_to_evict, block_table=table
                 )
                 if block_ids is None:
                     continue
                 for group_evict, ids in zip(blocks_to_evict, block_ids):
                     group_evict.update(ids)
-                if request.status == RequestStatus.RUNNING:
-                    affected.add(request.request_id)
-                elif request.request_id not in failed:
-                    async_affected.add(request.request_id)
+                request = self.requests.get(req_id)
+                if request is None or request.is_finished():
+                    continue
+                if table is not None:
+                    # A resumed request has a different live block table.
+                    if request.status == RequestStatus.PREEMPTED:
+                        failed[req_id] = request
+                        preempted_early.add(req_id)
+                elif request.status == RequestStatus.RUNNING:
+                    affected.add(req_id)
+                elif req_id not in failed:
+                    async_affected.add(req_id)
             if sum(map(len, blocks_to_evict)) == num_blocks:
                 break
 
