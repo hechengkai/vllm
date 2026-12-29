@@ -4455,8 +4455,9 @@ class Scheduler(SchedulerInterface):
         )
         # A reader may share only a later checkpoint, not the failed block.
         # Revisit earlier readers whenever a dependent suffix adds blocks.
-        while True:
-            num_blocks = sum(map(len, blocks_to_evict))
+        found_new_blocks = True
+        while found_new_blocks:
+            found_new_blocks = False
             for req_id, table in candidates:
                 block_ids = self.kv_cache_manager.get_block_ids_from_first_of(
                     req_id, blocks_to_evict, block_table=table
@@ -4464,7 +4465,10 @@ class Scheduler(SchedulerInterface):
                 if block_ids is None:
                     continue
                 for group_evict, ids in zip(blocks_to_evict, block_ids):
+                    previous_size = len(group_evict)
                     group_evict.update(ids)
+                    if len(group_evict) > previous_size:
+                        found_new_blocks = True
                 request = self.requests.get(req_id)
                 if request is None or request.is_finished():
                     continue
@@ -4477,8 +4481,6 @@ class Scheduler(SchedulerInterface):
                     affected.add(req_id)
                 elif req_id not in failed:
                     async_affected.add(req_id)
-            if sum(map(len, blocks_to_evict)) == num_blocks:
-                break
 
         self.kv_cache_manager.evict_blocks_by_group(blocks_to_evict)
         failed_async = self._handle_failed_recving(async_affected)
