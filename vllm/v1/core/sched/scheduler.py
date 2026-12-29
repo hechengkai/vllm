@@ -4424,10 +4424,7 @@ class Scheduler(SchedulerInterface):
         while True:
             num_blocks_before = sum(map(len, blocks_to_evict))
             for request in self.requests.values():
-                if request.status not in (
-                    RequestStatus.RUNNING,
-                    RequestStatus.WAITING_FOR_REMOTE_KVS,
-                ):
+                if not self._holds_kv_blocks(request):
                     continue
                 block_ids = self.kv_cache_manager.get_block_ids_from_first_of(
                     request.request_id, blocks_to_evict
