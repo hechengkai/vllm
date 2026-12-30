@@ -662,16 +662,29 @@ class _HMAMockConnector(Mock, SupportsHMA):
         return False, None
 
 
-def _multi_group_sync_load_scheduler(policy: str, *requests: Request) -> Scheduler:
+def _multi_group_sync_load_scheduler(
+    policy: str,
+    *requests: Request,
+    async_scheduling: bool = False,
+    num_blocks: int = 100,
+) -> Scheduler:
     """Two KV cache groups (full + sliding window); the first request loads
     all but its last block synchronously."""
+    config = create_vllm_config(kv_load_failure_policy=policy)
+    if async_scheduling:
+        config.scheduler_config.async_scheduling = True
     scheduler = create_scheduler(
-        create_vllm_config(kv_load_failure_policy=policy),
-        kv_cache_config=make_kv_cache_config(block_size=16, swa_enabled=True),
+        config,
+        num_blocks=num_blocks,
+        kv_cache_config=make_kv_cache_config(
+            block_size=16, swa_enabled=True, num_blocks=num_blocks
+        ),
     )
     for request in requests:
         scheduler.add_request(request=request)
     scheduler.connector = _HMAMockConnector()
+    scheduler.connector.has_pending_block_frees.return_value = False
+    scheduler.connector.can_preempt.return_value = True
     scheduler.connector.get_external_cache_hit_sources.side_effect = (
         create_mock_connector().get_external_cache_hit_sources.side_effect
     )
@@ -845,6 +858,47 @@ def test_multi_group_block_level_load_failure(policy: str):
     elif policy == "recompute":
         assert loader.status == reader.status == RequestStatus.PREEMPTED
         assert scheduler.schedule().scheduled_new_reqs[0].num_computed_tokens == 16
+
+
+@pytest.mark.parametrize("policy", ["recompute", "fail"])
+def test_multi_group_block_level_load_failure_with_in_flight_step(policy: str):
+    """KV pressure and sliding-window eviction must not hide a failed shared
+    block before the scheduler processes the load result."""
+    loader = create_request(num_tokens=144, common_prefix_len=128)
+    reader = create_request(num_tokens=144, common_prefix_len=128)
+    # Each group needs eight shared blocks and two private blocks. With the
+    # null block, 23 blocks leave room for just one request's next decode.
+    scheduler = _multi_group_sync_load_scheduler(
+        policy, loader, reader, async_scheduling=True, num_blocks=23
+    )
+    first = scheduler.schedule()
+    manager = scheduler.kv_cache_manager
+    bad = manager.get_block_ids(loader.request_id)[1][0]
+    assert manager.get_num_free_blocks() == 2
+
+    # Counting the 16 in-flight tokens as processed would slide the first
+    # block out of the 128-token window. Neither request can be preempted yet.
+    following = scheduler.schedule()
+    assert following.num_scheduled_tokens == {loader.request_id: 1}
+    assert not following.preempted_req_ids
+    loader_blocks = manager.get_block_ids(loader.request_id)
+    reader_blocks = manager.get_block_ids(reader.request_id)
+    assert loader_blocks[1][0] == reader_blocks[1][0] == bad
+
+    output = create_model_runner_output([loader, reader], token_id=100)
+    output.kv_connector_output = KVConnectorOutput(invalid_block_ids={(1, bad)})
+    scheduler.update_from_output(first, output)
+    assert not _cached(scheduler, loader_blocks)
+    assert not _cached(scheduler, reader_blocks)
+    scheduler.update_from_output(
+        following, create_model_runner_output([loader], token_id=101)
+    )
+    for request in (loader, reader):
+        assert request.num_output_tokens == 0
+        if policy == "fail":
+            assert request.status == RequestStatus.FINISHED_ERROR
+        elif policy == "recompute":
+            assert request.status == RequestStatus.PREEMPTED
 
 
 def test_failed_sync_recving_ignores_a_load_whose_output_was_processed():
