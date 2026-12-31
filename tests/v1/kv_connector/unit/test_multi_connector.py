@@ -35,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
     KVLoadRange,
     SupportsHMA,
+    add_sync_kv_load,
     supports_hma,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
@@ -315,17 +316,24 @@ def mc() -> MultiConnector:
     return mc
 
 
-def test_sync_loads_keep_earliest_start_across_connectors(mc: MultiConnector):
+@pytest.mark.parametrize("starts", [(0, 16), (16, 0)])
+def test_sync_loads_keep_earliest_start_across_connectors(mc: MultiConnector, starts):
+    sync_kv_load_start_tokens = {"hit": 48, "other": 16}
+
+    def register(output, tokens, start):
+        assert tokens is sync_kv_load_start_tokens
+        add_sync_kv_load(tokens, "restore", start)
+        add_sync_kv_load(tokens, "hit", start + 32)
+
     first, second = cast(list[MagicMock], mc._connectors)
-    first.get_sync_loads.return_value = {"restore": 16, "hit": 32}
-    second.get_sync_loads.return_value = {"restore": 0}
-    hits = {"hit": 48, "other": 16}
-    assert mc.get_sync_loads(SchedulerOutput.make_empty(), hits) == {
-        "restore": 0,
-        "hit": 32,
-        "other": 16,
-    }
-    assert hits == {"hit": 48, "other": 16}
+    first.register_sync_kv_loads.side_effect = lambda out, t: register(
+        out, t, starts[0]
+    )
+    second.register_sync_kv_loads.side_effect = lambda out, t: register(
+        out, t, starts[1]
+    )
+    mc.register_sync_kv_loads(SchedulerOutput.make_empty(), sync_kv_load_start_tokens)
+    assert sync_kv_load_start_tokens == {"restore": 0, "hit": 32, "other": 16}
 
 
 def test_preemption_requires_all_connectors(mc: MultiConnector):

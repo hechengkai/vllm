@@ -851,7 +851,7 @@ class Scheduler(SchedulerInterface):
         # Whether the running batch contains any prefill requests.
         prefill_scheduled = False
         # Local prefix boundaries for hits consumed by this forward.
-        sync_prefix_hits: dict[str, int] = {}
+        sync_kv_load_start_tokens: dict[str, int] = {}
 
         # For logging.
         scheduled_timestamp = time.monotonic()
@@ -1793,7 +1793,9 @@ class Scheduler(SchedulerInterface):
                 self.deferred_waiting.discard(request)
                 self.running.append(request)
                 if num_external_computed_tokens > 0:
-                    sync_prefix_hits[request.request_id] = num_new_local_computed_tokens
+                    sync_kv_load_start_tokens[request.request_id] = (
+                        num_new_local_computed_tokens
+                    )
                 if self.collect_stats:
                     request.record_event(
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp
@@ -2031,9 +2033,11 @@ class Scheduler(SchedulerInterface):
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
         if self.connector is not None:
-            loads = self.connector.get_sync_loads(scheduler_output, sync_prefix_hits)
-            if loads:
-                self._register_sync_loads(scheduler_output, loads)
+            self.connector.register_sync_kv_loads(
+                scheduler_output, sync_kv_load_start_tokens
+            )
+            if sync_kv_load_start_tokens:
+                self._register_sync_loads(scheduler_output, sync_kv_load_start_tokens)
             if self.kv_checksum is not None:
                 self.kv_checksum.on_scheduled(scheduler_output, self.requests)
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
@@ -2081,11 +2085,11 @@ class Scheduler(SchedulerInterface):
         return scheduler_output
 
     def _register_sync_loads(
-        self, output: SchedulerOutput, loads: dict[str, int]
+        self, output: SchedulerOutput, sync_kv_load_start_tokens: dict[str, int]
     ) -> None:
         """Snapshot this step's destinations before a later step can free them."""
         blocks: dict[str, tuple[list[int], ...]] = {}
-        for req_id, start in loads.items():
+        for req_id, start in sync_kv_load_start_tokens.items():
             if req_id not in output.num_scheduled_tokens:
                 raise ValueError(f"Sync KV load for unscheduled request {req_id}")
             if not isinstance(start, int) or not (

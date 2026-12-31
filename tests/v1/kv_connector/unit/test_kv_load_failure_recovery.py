@@ -679,7 +679,6 @@ def _multi_group_sync_load_scheduler(
     for request in requests:
         scheduler.add_request(request=request)
     scheduler.connector = _HMAMockConnector()
-    scheduler.connector.get_sync_loads.side_effect = lambda output, hits: hits
     scheduler.connector.get_external_cache_hit_sources.side_effect = (
         create_mock_connector().get_external_cache_hit_sources.side_effect
     )
@@ -815,13 +814,12 @@ def test_connector_declared_sync_load_on_running_request(policy: str):
     )
     first = scheduler.schedule()
 
-    def restore(output, hits):
+    def restore(output, sync_kv_load_start_tokens):
         if failed.request_id in output.scheduled_cached_reqs.req_ids:
-            assert not hits
-            return {failed.request_id: 0}
-        return hits
+            assert not sync_kv_load_start_tokens
+            sync_kv_load_start_tokens[failed.request_id] = 0
 
-    scheduler.connector.get_sync_loads.side_effect = restore
+    scheduler.connector.register_sync_kv_loads.side_effect = restore
     second = scheduler.schedule()
     assert failed.request_id in second.scheduled_cached_reqs.req_ids
     assert second.has_sync_kv_loads

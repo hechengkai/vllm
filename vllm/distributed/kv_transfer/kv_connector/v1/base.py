@@ -84,6 +84,15 @@ CopyBlocksOp = Callable[
 ]
 
 
+def add_sync_kv_load(
+    sync_kv_load_start_tokens: dict[str, int], req_id: str, start_token: int
+) -> None:
+    """Keep the earliest token affected by any synchronous read of this request."""
+    sync_kv_load_start_tokens[req_id] = min(
+        start_token, sync_kv_load_start_tokens.get(req_id, start_token)
+    )
+
+
 @dataclass(frozen=True)
 class KVLoadRange:
     """Half-open absolute token range assigned to one connector.
@@ -786,20 +795,20 @@ class KVConnectorBase_V1(ABC):
         """
         raise NotImplementedError
 
-    def get_sync_loads(
-        self, scheduler_output: SchedulerOutput, sync_prefix_hits: dict[str, int]
-    ) -> dict[str, int]:
-        """Declare synchronous KV reads for the scheduled forward.
+    def register_sync_kv_loads(
+        self,
+        scheduler_output: SchedulerOutput,
+        sync_kv_load_start_tokens: dict[str, int],
+    ) -> None:
+        """Register synchronous reads before build_connector_meta.
 
-        Each value is the first token whose KV may be invalid on failure.
-        The default tracks external prefix hits from the end of the local
-        prefix. A connector restoring previously computed KV can add requests
-        or move the start earlier. Return a new mapping for any changes.
-
-        Called before build_connector_meta. Report failed reads through
-        failed_sync_recving in the same step, including for repeated reads.
+        The scheduler seeds this mapping with the end of the local prefix
+        for each synchronous external hit. Use add_sync_kv_load to add a
+        request or move its start earlier in place. All connectors share
+        the mapping for this step. Report failures via failed_sync_recving
+        in the same forward.
         """
-        return sync_prefix_hits
+        return
 
     @abstractmethod
     def build_connector_meta(
