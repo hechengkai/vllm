@@ -665,16 +665,21 @@ class _HMAMockConnector(Mock, SupportsHMA):
         return False, None
 
 
-def _multi_group_sync_load_scheduler(policy: str, *requests: Request) -> Scheduler:
+def _multi_group_sync_load_scheduler(
+    policy: str, *requests: Request, async_scheduling: bool = False
+) -> Scheduler:
     """Two KV cache groups (full + sliding window); the first request loads
     all but its last block synchronously."""
+    config = create_vllm_config(kv_load_failure_policy=policy)
+    config.scheduler_config.async_scheduling = async_scheduling
     scheduler = create_scheduler(
-        create_vllm_config(kv_load_failure_policy=policy),
+        config,
         kv_cache_config=make_kv_cache_config(block_size=16, swa_enabled=True),
     )
     for request in requests:
         scheduler.add_request(request=request)
     scheduler.connector = _HMAMockConnector()
+    scheduler.connector.get_sync_loads.side_effect = lambda output, hits: hits
     scheduler.connector.get_external_cache_hit_sources.side_effect = (
         create_mock_connector().get_external_cache_hit_sources.side_effect
     )
@@ -799,6 +804,45 @@ def test_sync_load_failure_evicts_blocks_of_the_step_in_flight(policy: str):
     )
 
     assert not _cached(scheduler, (block_ids,))
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_connector_declared_sync_load_on_running_request(policy: str):
+    """A later load has its own record even before the previous output arrives."""
+    failed, other = create_request(num_tokens=64), create_request(num_tokens=32)
+    scheduler = _multi_group_sync_load_scheduler(
+        policy, failed, other, async_scheduling=True
+    )
+    first = scheduler.schedule()
+
+    def restore(output, hits):
+        if failed.request_id in output.scheduled_cached_reqs.req_ids:
+            assert not hits
+            return {failed.request_id: 0}
+        return hits
+
+    scheduler.connector.get_sync_loads.side_effect = restore
+    second = scheduler.schedule()
+    assert failed.request_id in second.scheduled_cached_reqs.req_ids
+    assert second.has_sync_kv_loads
+    blocks = scheduler.kv_cache_manager.get_block_ids(failed.request_id)
+
+    scheduler.update_from_output(first, create_model_runner_output([failed, other]))
+    scheduler.update_from_output(
+        second,
+        create_model_runner_output(
+            [failed, other], failed_sync_recving={failed.request_id}, use_eos=True
+        ),
+    )
+
+    assert not _cached(scheduler, blocks)
+    assert other.status == RequestStatus.FINISHED_STOPPED
+    assert failed.num_output_tokens == 1
+    if policy == "fail":
+        assert failed.status == RequestStatus.FINISHED_ERROR
+    elif policy == "recompute":
+        assert failed.status == RequestStatus.PREEMPTED
+        assert scheduler.schedule().scheduled_new_reqs[0].num_computed_tokens == 0
 
 
 def test_failed_sync_recving_ignores_requests_without_a_sync_load():

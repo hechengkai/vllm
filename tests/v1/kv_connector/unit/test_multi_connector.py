@@ -315,6 +315,19 @@ def mc() -> MultiConnector:
     return mc
 
 
+def test_sync_loads_keep_earliest_start_across_connectors(mc: MultiConnector):
+    first, second = cast(list[MagicMock], mc._connectors)
+    first.get_sync_loads.return_value = {"restore": 16, "hit": 32}
+    second.get_sync_loads.return_value = {"restore": 0}
+    hits = {"hit": 48, "other": 16}
+    assert mc.get_sync_loads(SchedulerOutput.make_empty(), hits) == {
+        "restore": 0,
+        "hit": 32,
+        "other": 16,
+    }
+    assert hits == {"hit": 48, "other": 16}
+
+
 def test_preemption_requires_all_connectors(mc: MultiConnector):
     first, second = cast(list[MagicMock], mc._connectors)
     first.can_preempt.return_value = True

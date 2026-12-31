@@ -786,6 +786,21 @@ class KVConnectorBase_V1(ABC):
         """
         raise NotImplementedError
 
+    def get_sync_loads(
+        self, scheduler_output: SchedulerOutput, sync_prefix_hits: dict[str, int]
+    ) -> dict[str, int]:
+        """Declare synchronous KV reads for the scheduled forward.
+
+        Each value is the first token whose KV may be invalid on failure.
+        The default tracks external prefix hits from the end of the local
+        prefix. A connector restoring previously computed KV can add requests
+        or move the start earlier. Return a new mapping for any changes.
+
+        Called before build_connector_meta. Report failed reads through
+        failed_sync_recving in the same step, including for repeated reads.
+        """
+        return sync_prefix_hits
+
     @abstractmethod
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput

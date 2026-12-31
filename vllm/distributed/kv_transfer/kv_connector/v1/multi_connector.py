@@ -986,6 +986,20 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def may_load_async(self, request: "Request") -> bool:
         return any(c.may_load_async(request) for c in self._connectors)
 
+    def get_sync_loads(
+        self, scheduler_output: SchedulerOutput, sync_prefix_hits: dict[str, int]
+    ) -> dict[str, int]:
+        # An external prefix can span children. A restore by any one of
+        # them can invalidate KV earlier than the combined prefix load.
+        loads = sync_prefix_hits.copy()
+        for connector in self._connectors:
+            child = connector.get_sync_loads(scheduler_output, sync_prefix_hits)
+            if child is sync_prefix_hits:
+                continue
+            for req_id, start in child.items():
+                loads[req_id] = min(start, loads.get(req_id, start))
+        return loads
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> MultiKVConnectorMetadata:

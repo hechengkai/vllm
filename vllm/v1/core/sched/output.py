@@ -346,6 +346,8 @@ class SchedulerOutput:
     # Whether any scheduled request consumes KV that the connector loads
     # synchronously during this step (load_async=False).
     has_sync_kv_loads: bool = False
+    # The scheduler retains the block tables locally until this output returns.
+    sync_kv_load_id: int | None = None
 
     # Whether async KV loads or sends are in flight, so workers should poll
     # the connector for finished transfers between steps.
